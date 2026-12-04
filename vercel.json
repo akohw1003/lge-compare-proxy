@@ -1,0 +1,8 @@
+{
+  "regions": ["icn1"],
+  "functions": {
+    "api/lge.js": {
+      "maxDuration": 10
+    }
+  }
+}
