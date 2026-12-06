@@ -1,10 +1,10 @@
-// api/lge.js - LG닷컴 다중 검색 API 대응 + 딥 파서 버전
+// api/lge.js - GET 방식 전환 + Next.js(__NEXT_DATA__) 및 다중 엔드포인트 완벽 대응 버전
 const LGE_BASE = "https://www.lge.co.kr";
 
 const BROWSER_HEADERS = {
   "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
   "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8",
-  "Referer": "https://www.lge.co.kr/",
+  "Referer": "https://www.lge.co.kr/search/result",
   "Origin": "https://www.lge.co.kr"
 };
 
@@ -18,84 +18,90 @@ export default async function handler(req, res) {
   const action = req.query.action;
 
   try {
-    // [1] 모델명 실시간 검색 (자동완성 API + 통합검색 API 이중 조회)
+    // [1] 모델명 실시간 검색
     if (action === "search") {
       const keyword = (req.query.q || "").trim();
       if (!keyword) return res.status(200).json({ items: [] });
 
       let items = [];
       const debug = {};
+      const enc = encodeURIComponent(keyword);
 
-      // 시도 1: 자동완성 API (search 파라미터)
-      const autoBody = new URLSearchParams({ search: keyword, keyword: keyword });
-      const autoRes = await fetch(`${LGE_BASE}/search/autocomplete.lgajax`, {
-        method: "POST",
+      // 시도 1: GET 방식 자동완성 API 호출 (search & keyword 파라미터 모두 전달)
+      const autoUrl = `${LGE_BASE}/search/autocomplete.lgajax?search=${enc}&keyword=${enc}&force=false`;
+      const autoRes = await fetch(autoUrl, {
+        method: "GET",
         headers: {
           ...BROWSER_HEADERS,
-          "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
           "X-Requested-With": "XMLHttpRequest",
           "Accept": "application/json, text/javascript, */*; q=0.01"
-        },
-        body: autoBody.toString()
+        }
       });
 
       const autoText = await autoRes.text();
-      debug.autoStatus = autoRes.status;
+      debug.autoGetStatus = autoRes.status;
+      debug.autoPreview = autoText.slice(0, 200);
 
       try {
         const autoJson = JSON.parse(autoText);
-        debug.autoTopKeys = Object.keys(autoJson || {});
-        debug.autoDataKeys = Object.keys(autoJson?.data || {});
         items = extractProductsDeep(autoJson);
-      } catch {
-        debug.autoNonJson = autoText.slice(0, 150);
-      }
+      } catch {}
 
-      // 시도 2: 자동완성에서 제품 배열이 안 나왔을 경우 -> 통합검색 결과 유닛 API 호출
+      // 시도 2: 통합검색 API 엔드포인트 후보 순차 조회 (GET & POST)
       if (items.length === 0) {
-        const unitBody = new URLSearchParams({
-          search: keyword,
-          unit: "product",
-          sort: "best",
-          page: "1"
-        });
-        const unitRes = await fetch(`${LGE_BASE}/search/resultUnit.lgajax`, {
-          method: "POST",
-          headers: {
-            ...BROWSER_HEADERS,
-            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-            "X-Requested-With": "XMLHttpRequest",
-            "Accept": "application/json, text/javascript, */*; q=0.01"
+        const apiCandidates = [
+          {
+            url: `${LGE_BASE}/mkt/api/search/retrieveSearchProductList.lgajax?search=${enc}&page=1&size=10`,
+            method: "GET"
           },
-          body: unitBody.toString()
-        });
+          {
+            url: `${LGE_BASE}/search/retrieveSearchAll.lgajax?search=${enc}`,
+            method: "GET"
+          },
+          {
+            url: `${LGE_BASE}/search/resultUnit?search=${enc}&unitName=product`,
+            method: "GET"
+          }
+        ];
 
-        const unitText = await unitRes.text();
-        debug.unitStatus = unitRes.status;
-        try {
-          const unitJson = JSON.parse(unitText);
-          debug.unitDataKeys = Object.keys(unitJson?.data || unitJson || {});
-          items = extractProductsDeep(unitJson);
-        } catch {
-          debug.unitNonJson = unitText.slice(0, 150);
+        for (const cand of apiCandidates) {
+          try {
+            const r = await fetch(cand.url, {
+              method: cand.method,
+              headers: {
+                ...BROWSER_HEADERS,
+                "X-Requested-With": "XMLHttpRequest",
+                "Accept": "application/json, text/html, */*"
+              }
+            });
+            const txt = await r.text();
+            if (txt.trim().startsWith("{")) {
+              const j = JSON.parse(txt);
+              const extracted = extractProductsDeep(j);
+              if (extracted.length > 0) {
+                items = extracted;
+                debug.matchedEndpoint = cand.url;
+                break;
+              }
+            }
+          } catch {}
         }
       }
 
-      // 시도 3: 검색 결과 웹페이지 HTML 내 JSON 데이터 추출
+      // 시도 3: 검색 결과 HTML(23만 자) 내부의 __NEXT_DATA__ 및 링크/스크립트 직접 파싱
       if (items.length === 0) {
-        const htmlRes = await fetch(`${LGE_BASE}/search/result?search=${encodeURIComponent(keyword)}`, {
+        const htmlRes = await fetch(`${LGE_BASE}/search/result?search=${enc}`, {
           headers: BROWSER_HEADERS
         });
         const html = await htmlRes.text();
         debug.htmlStatus = htmlRes.status;
-        debug.htmlLen = html.length;
-        items = extractProductsFromHtml(html);
+        items = extractFromSearchHtml(html, debug);
       }
 
       return res.status(200).json({ count: items.length, items, debug });
     }
 
-    // [2] 제품 상세 스펙 파싱
+    // [2] 제품 상세 페이지 스펙 파싱 (?action=spec&path=/refrigerators/s834mee111)
     if (action === "spec") {
       const targetPath = req.query.path;
       if (!targetPath || !targetPath.startsWith("/")) {
@@ -148,7 +154,7 @@ export default async function handler(req, res) {
   }
 }
 
-// JSON 구조 깊숙이 어디에 있든 제품 객체(modelName/sku 포함)를 모두 찾아내는 함수
+// JSON 객체 트리 전체 탐색으로 제품 리스트 추출
 function extractProductsDeep(obj) {
   const found = [];
   const seen = new Set();
@@ -160,20 +166,45 @@ function extractProductsDeep(obj) {
       return;
     }
 
-    const sku = node.modelName || node.sku || node.model_sku || "";
-    const urlPath = node.modelUrlPath || node.pdpUrl || node.url || "";
-    const name = node.modelDisplayName || node.model_name || node.title || node.prodName || "";
+    const sku = node.modelName || node.sku || node.model_sku || node.modelCode || "";
+    const urlPath = node.modelUrlPath || node.pdpUrl || node.linkUrl || node.url || "";
+    const name =
+      node.modelDisplayName ||
+      node.modelDisplayNamePlusSpec ||
+      node.model_name ||
+      node.prodName ||
+      node.title ||
+      "";
 
-    if (sku && urlPath && typeof sku === "string" && !seen.has(sku)) {
-      seen.add(sku);
-      const img = node.smallImageAddr || node.mediumImageAddr || node.largeImageAddr || node.imageUrl || "";
+    if (
+      sku &&
+      typeof sku === "string" &&
+      /^[A-Z0-9-]{5,}$/i.test(clean(sku)) &&
+      (urlPath || node.modelId) &&
+      !seen.has(sku)
+    ) {
+      const cleanSku = clean(sku);
+      seen.add(cleanSku);
+      const img =
+        node.smallImageAddr ||
+        node.mediumImageAddr ||
+        node.largeImageAddr ||
+        node.imageUrl ||
+        node.thumbUrl ||
+        "";
+
+      let finalPath = urlPath;
+      if (finalPath && finalPath.startsWith("http")) {
+        try { finalPath = new URL(finalPath).pathname; } catch {}
+      }
+
       found.push({
         modelId: node.modelId || node.model_id || "",
-        sku: clean(sku),
-        name: clean(name),
-        price: node.obsSellingPrice || node.benefitPrice || node.price || "",
+        sku: cleanSku,
+        name: clean(name) || cleanSku,
+        price: node.obsSellingPrice || node.benefitPrice || node.salePrice || node.price || "",
         imageUrl: img ? (img.startsWith("http") ? img : `${LGE_BASE}${img}`) : "",
-        urlPath: urlPath.startsWith("http") ? new URL(urlPath).pathname : urlPath
+        urlPath: finalPath || `/${cleanSku.toLowerCase()}`
       });
     }
 
@@ -184,37 +215,61 @@ function extractProductsDeep(obj) {
   return found;
 }
 
-// HTML 내 data-ec-product 속성에서 제품 추출
-function extractProductsFromHtml(html) {
-  const found = [];
-  const seen = new Set();
-  const regex = /data-ec-product=['"]([^'"]+)['"]/gi;
-  let m;
-  while ((m = regex.exec(html)) !== null) {
+// 검색 결과 HTML 내부에서 __NEXT_DATA__ 또는 ajax URL 및 제품 카드 추출
+function extractFromSearchHtml(html, debug) {
+  // 1) Next.js __NEXT_DATA__ JSON 파싱
+  const nextMatch = html.match(/<script[^>]*id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/i);
+  if (nextMatch) {
+    debug.hasNextData = true;
     try {
-      const decoded = m[1].replace(/&quot;/g, '"').replace(/&#39;/g, "'");
-      const data = JSON.parse(decoded);
-      const sku = data.model_sku || data.modelName;
-      if (sku && !seen.has(sku)) {
-        seen.add(sku);
-        found.push({
-          modelId: data.model_id || "",
-          sku,
-          name: data.model_name || "",
-          price: data.discounted_price || data.price || "",
-          imageUrl: data.model_id ? `${LGE_BASE}/kr/images/refrigerators/${data.model_id.toLowerCase()}/${data.model_id.toLowerCase()}-350x350.jpg` : "",
-          urlPath: `/search/result?search=${encodeURIComponent(sku)}`
-        });
-      }
+      const nextJson = JSON.parse(nextMatch[1]);
+      const items = extractProductsDeep(nextJson);
+      if (items.length > 0) return items;
     } catch {}
   }
-  return found;
+
+  // 2) 검색 페이지가 실제로 사용하는 ajax URL 힌트 수집 (디버깅용)
+  const ajaxHints = [...new Set((html.match(/\/[a-zA-Z0-9/_-]+\.lgajax/g) || []))];
+  debug.foundAjaxUrls = ajaxHints.slice(0, 15);
+
+  // 3) a 태그 href 중 제품 상세 링크 직접 수집
+  const items = [];
+  const seen = new Set();
+  const linkRegex = /href=["'](\/[a-z0-9-]+\/([a-z0-9]{7,15}))["']/gi;
+  let m;
+  while ((m = linkRegex.exec(html)) !== null) {
+    const path = m[1];
+    const slug = m[2].toUpperCase();
+    if (!path.includes("/story/") && !path.includes("/support/") && !path.includes("/category/") && !seen.has(slug)) {
+      seen.add(slug);
+      items.push({
+        modelId: "",
+        sku: slug,
+        name: slug,
+        price: "",
+        imageUrl: "",
+        urlPath: path
+      });
+    }
+  }
+  return items;
 }
 
+// 상세 페이지 HTML에서 스펙 전체 추출 (일반 HTML + __NEXT_DATA__ 모두 지원)
 function parseSpecs(html) {
   const specs = {};
   let match;
 
+  // 1) __NEXT_DATA__ 안에 스펙 배열이 있는 경우 추출
+  const nextMatch = html.match(/<script[^>]*id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/i);
+  if (nextMatch) {
+    try {
+      const nextJson = JSON.parse(nextMatch[1]);
+      walkSpecs(nextJson, specs);
+    } catch {}
+  }
+
+  // 2) dt / dd 구조
   const dlRegex = /<dt[^>]*>([\s\S]*?)<\/dt>\s*<dd[^>]*>([\s\S]*?)<\/dd>/gi;
   while ((match = dlRegex.exec(html)) !== null) {
     const k = clean(match[1]);
@@ -222,6 +277,7 @@ function parseSpecs(html) {
     if (k && v && k.length < 40 && !k.includes("고객센터")) specs[k] = v;
   }
 
+  // 3) spec-highlight 구조
   const liRegex = /spec-highlight-title[^>]*>([\s\S]*?)<\/strong>[\s\S]*?spec-highlight-value[^>]*>([\s\S]*?)<\/span>/gi;
   while ((match = liRegex.exec(html)) !== null) {
     const k = clean(match[1]);
@@ -229,7 +285,29 @@ function parseSpecs(html) {
     if (k && v) specs[k] = v;
   }
 
+  // 4) th / td 테이블 구조
+  const trRegex = /<th[^>]*>([\s\S]*?)<\/th>\s*<td[^>]*>([\s\S]*?)<\/td>/gi;
+  while ((match = trRegex.exec(html)) !== null) {
+    const k = clean(match[1]);
+    const v = clean(match[2]);
+    if (k && v && k.length < 40) specs[k] = v;
+  }
+
   return specs;
+}
+
+function walkSpecs(node, out) {
+  if (!node || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    node.forEach(n => walkSpecs(n, out));
+    return;
+  }
+  const key = node.specName || node.title || node.name;
+  const val = node.specValue || node.value || node.subTitle;
+  if (typeof key === "string" && typeof val === "string" && key.length < 40 && val.length < 200) {
+    out[clean(key)] = clean(val);
+  }
+  Object.values(node).forEach(v => walkSpecs(v, out));
 }
 
 function clean(str) {
